@@ -75,6 +75,7 @@ async def is_admin_async(user_id: Optional[int]) -> bool:
 
 async def init_db() -> None:
     async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("PRAGMA foreign_keys = ON")
         await db.execute(
             """
             CREATE TABLE IF NOT EXISTS admins (
@@ -216,6 +217,13 @@ async def sections_keyboard(subject_id: int, user_id: int) -> InlineKeyboardMark
                 ),
             ]
         )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="🗑 Fanni o'chirish", callback_data=f"adm:del_subj:{subject_id}"
+                )
+            ]
+        )
     rows.append(
         [InlineKeyboardButton(text="⬅️ Fanlarga qaytish", callback_data="back:subjects")]
     )
@@ -275,10 +283,13 @@ async def open_section(callback: CallbackQuery) -> None:
     items = await get_materials(subject_id, section)
     label = SECTION_LABELS.get(section, section)
 
-    rows = [
-        [InlineKeyboardButton(text=f"📄 {title}", callback_data=f"mat:{mid}")]
-        for mid, title, *_ in items
-    ]
+    rows = []
+    for mid, title, *_ in items:
+        row = [InlineKeyboardButton(text=f"📄 {title}", callback_data=f"mat:{mid}")]
+        if await is_admin_async(callback.from_user.id):
+            row.append(InlineKeyboardButton(text="🗑", callback_data=f"adm:del_mat:{mid}"))
+        rows.append(row)
+
     if await is_admin_async(callback.from_user.id):
         rows.append(
             [
@@ -310,13 +321,32 @@ async def send_material(callback: CallbackQuery) -> None:
         await callback.answer("Material topilmadi", show_alert=True)
         return
     _, title, kind, file_id, url = item
+
+    kb = None
+    if await is_admin_async(callback.from_user.id):
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="🗑 O'chirish", callback_data=f"adm:del_mat:{material_id}"
+                    )
+                ]
+            ]
+        )
+
     if kind == "document" and file_id:
-        await callback.message.answer_document(file_id, caption=f"📄 {title}")
+        await callback.message.answer_document(
+            file_id, caption=f"📄 {title}", reply_markup=kb
+        )
     elif kind == "video" and file_id:
-        await callback.message.answer_video(file_id, caption=f"🎬 {title}")
+        await callback.message.answer_video(
+            file_id, caption=f"🎬 {title}", reply_markup=kb
+        )
     else:
         await callback.message.answer(
-            f"🔗 <b>{title}</b>\n{url or 'Havola yo‘q'}", parse_mode="HTML"
+            f"🔗 <b>{title}</b>\n{url or 'Havola yo‘q'}",
+            parse_mode="HTML",
+            reply_markup=kb,
         )
     await callback.answer()
 
@@ -352,6 +382,25 @@ async def admin_add_subject_save(message: Message, state: FSMContext) -> None:
         reply_markup=await subjects_keyboard(subjects, message.from_user.id),
         parse_mode="HTML",
     )
+
+
+@router.callback_query(F.data.startswith("adm:del_subj:"))
+async def admin_delete_subject(callback: CallbackQuery) -> None:
+    if not await is_admin_async(callback.from_user.id):
+        await callback.answer("Faqat admin o‘chira oladi", show_alert=True)
+        return
+    subject_id = int(callback.data.split(":")[2])
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("PRAGMA foreign_keys = ON")
+        await db.execute("DELETE FROM materials WHERE subject_id = ?", (subject_id,))
+        await db.execute("DELETE FROM subjects WHERE id = ?", (subject_id,))
+        await db.commit()
+    subjects = await get_subjects()
+    await callback.message.edit_text(
+        "✅ Fan o‘chirildi.\nFanlar ro‘yxati:",
+        reply_markup=await subjects_keyboard(subjects, callback.from_user.id),
+    )
+    await callback.answer()
 
 
 @router.callback_query(F.data.startswith("adm:add:"))
@@ -423,6 +472,22 @@ async def admin_add_material_save(message: Message, state: FSMContext) -> None:
         f"✅ Yuklandi!\nBo‘lim: {SECTION_LABELS[section]}\nNomi: <b>{title}</b>",
         parse_mode="HTML",
     )
+
+
+@router.callback_query(F.data.startswith("adm:del_mat:"))
+async def admin_delete_material(callback: CallbackQuery) -> None:
+    if not await is_admin_async(callback.from_user.id):
+        await callback.answer("Faqat admin o‘chira oladi", show_alert=True)
+        return
+    material_id = int(callback.data.split(":")[2])
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("DELETE FROM materials WHERE id = ?", (material_id,))
+        await db.commit()
+    try:
+        await callback.message.delete()
+    except Exception:
+        pass
+    await callback.answer("Material o‘chirildi", show_alert=True)
 
 
 @router.callback_query(F.data == "adm:admins")

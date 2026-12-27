@@ -1,11 +1,12 @@
 import asyncio
 import logging
 import os
+import ssl
 from typing import Optional
 
 import aiohttp
 from aiohttp import web
-import aiosqlite
+import asyncpg
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import CommandStart
 from aiogram.fsm.context import FSMContext
@@ -24,6 +25,7 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 ADMIN_IDS = {
     int(x.strip())
     for x in os.getenv("ADMIN_IDS", "").split(",")
@@ -31,13 +33,16 @@ ADMIN_IDS = {
 }
 SELF_URL = os.getenv("SELF_URL", "").strip().rstrip("/")
 PORT = int(os.getenv("PORT", "10000"))
-DB_PATH = os.getenv("DB_PATH", "/tmp/edu_bot.db")
 KEEPALIVE_INTERVAL = int(os.getenv("KEEPALIVE_INTERVAL", "600"))
+SEED_DEMO = os.getenv("SEED_DEMO", "0").strip() == "1"
 
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN ko'rsatilmagan!")
+if not DATABASE_URL:
+    raise RuntimeError("DATABASE_URL ko'rsatilmagan!")
 
 router = Router()
+db_pool: Optional[asyncpg.Pool] = None
 
 SECTION_LABELS = {
     "practical": "🧪 Amaliy ishlar",
@@ -53,17 +58,23 @@ class AdminStates(StatesGroup):
     waiting_new_admin_id = State()
 
 
+def get_pool() -> asyncpg.Pool:
+    if db_pool is None:
+        raise RuntimeError("DB pool hali ishga tushmagan")
+    return db_pool
+
+
 def is_super_admin(user_id: Optional[int]) -> bool:
     return user_id is not None and user_id in ADMIN_IDS
 
 
 async def get_admin_ids() -> set[int]:
     ids = set(ADMIN_IDS)
-    async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute("SELECT user_id FROM admins")
-        rows = await cur.fetchall()
-    for (uid,) in rows:
-        ids.add(int(uid))
+    pool = get_pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch("SELECT user_id FROM admins")
+    for row in rows:
+        ids.add(int(row["user_id"]))
     return ids
 
 
@@ -74,112 +85,118 @@ async def is_admin_async(user_id: Optional[int]) -> bool:
 
 
 async def init_db() -> None:
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("PRAGMA foreign_keys = ON")
-        await db.execute(
+    pool = get_pool()
+    async with pool.acquire() as conn:
+        await conn.execute(
             """
             CREATE TABLE IF NOT EXISTS admins (
-                user_id INTEGER PRIMARY KEY,
-                added_by INTEGER,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                user_id BIGINT PRIMARY KEY,
+                added_by BIGINT,
+                created_at TIMESTAMPTZ DEFAULT NOW()
             )
             """
         )
-        await db.execute(
+        await conn.execute(
             """
             CREATE TABLE IF NOT EXISTS subjects (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id SERIAL PRIMARY KEY,
                 name TEXT UNIQUE NOT NULL
             )
             """
         )
-        await db.execute(
+        await conn.execute(
             """
             CREATE TABLE IF NOT EXISTS materials (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                subject_id INTEGER NOT NULL,
+                id SERIAL PRIMARY KEY,
+                subject_id INTEGER NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
                 section TEXT NOT NULL CHECK(section IN ('practical', 'independent', 'video')),
                 title TEXT NOT NULL,
                 kind TEXT NOT NULL CHECK(kind IN ('document', 'video', 'link')),
                 file_id TEXT,
                 url TEXT,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY (subject_id) REFERENCES subjects(id) ON DELETE CASCADE
+                created_at TIMESTAMPTZ DEFAULT NOW()
             )
             """
         )
         for uid in ADMIN_IDS:
-            await db.execute(
-                "INSERT OR IGNORE INTO admins (user_id, added_by) VALUES (?, ?)",
-                (uid, uid),
+            await conn.execute(
+                """
+                INSERT INTO admins (user_id, added_by)
+                VALUES ($1, $2)
+                ON CONFLICT (user_id) DO NOTHING
+                """,
+                uid,
+                uid,
             )
-        await db.commit()
 
-        cur = await db.execute("SELECT COUNT(*) FROM subjects")
-        (cnt,) = await cur.fetchone()
-        if cnt == 0:
-            subject_name = "Kompyuter ko'rish (KK2606)"
-            await db.execute(
-                "INSERT OR IGNORE INTO subjects (name) VALUES (?)",
-                (subject_name,),
-            )
-            cur = await db.execute(
-                "SELECT id FROM subjects WHERE name = ?", (subject_name,)
-            )
-            (subj_id,) = await cur.fetchone()
-
-            seed_items = [
-                ("practical", "A1. MATLABda tasvirni yuklash va ko'rsatish"),
-                ("practical", "A2. Tasvirni o'qish va atributlarni tekshirish"),
-                ("practical", "A3. Gistogramma va kontrast tahlili (imhist, imadjust, histeq)"),
-                ("practical", "A6. Chegaralarni aniqlash (Sobel, Prewitt, Canny)"),
-                ("practical", "A15. Stereo tasvirlardan chuqurlik xaritasini yaratish"),
-                ("independent", "1. Kompyuter ko'rish texnologiyalari tarixi va qo'llanilishi"),
-                ("independent", "7. Canny edge detection algoritmi tadqiqoti"),
-                ("independent", "12. CNN yordamida qo'l yozuvi raqamlarini tanib olish"),
-                ("independent", "16. YOLO algoritmi yordamida real vaqt obyekt aniqlash"),
-                ("video", "M1. Kompyuter ko'rishga kirish"),
-                ("video", "M5. OpenCV muhitida gistogramma ekvalizatsiyasi"),
-                ("video", "M13. CNN arxitekturasi va ishlash prinsipi"),
-            ]
-            for section, title in seed_items:
-                await db.execute(
+        if SEED_DEMO:
+            subj_cnt = await conn.fetchval("SELECT COUNT(*) FROM subjects")
+            adm_cnt = await conn.fetchval("SELECT COUNT(*) FROM admins")
+            if subj_cnt == 0 and adm_cnt <= len(ADMIN_IDS):
+                subject_name = "Kompyuter ko'rish (KK2606)"
+                await conn.execute(
                     """
-                    INSERT INTO materials (subject_id, section, title, kind, file_id, url)
-                    VALUES (?, ?, ?, 'link', NULL, 'https://example.com')
+                    INSERT INTO subjects (name)
+                    VALUES ($1)
+                    ON CONFLICT (name) DO NOTHING
                     """,
-                    (subj_id, section, title),
+                    subject_name,
                 )
-            await db.commit()
+                subj_id = await conn.fetchval(
+                    "SELECT id FROM subjects WHERE name = $1", subject_name
+                )
+                if subj_id is not None:
+                    seed_items = [
+                        ("practical", "A1. MATLABda tasvirni yuklash va ko'rsatish"),
+                        ("practical", "A2. Tasvirni o'qish va atributlarni tekshirish"),
+                        ("practical", "A3. Gistogramma va kontrast tahlili (imhist, imadjust, histeq)"),
+                        ("video", "M1. Kompyuter ko'rishga kirish"),
+                    ]
+                    for section, title in seed_items:
+                        await conn.execute(
+                            """
+                            INSERT INTO materials (subject_id, section, title, kind, file_id, url)
+                            VALUES ($1, $2, $3, 'link', NULL, 'https://example.com')
+                            """,
+                            subj_id,
+                            section,
+                            title,
+                        )
 
 
 async def get_subjects():
-    async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute("SELECT id, name FROM subjects ORDER BY name ASC")
-        return await cur.fetchall()
+    pool = get_pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch("SELECT id, name FROM subjects ORDER BY name ASC")
+    return [(r["id"], r["name"]) for r in rows]
 
 
 async def get_materials(subject_id: int, section: str):
-    async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute(
+    pool = get_pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
             """
             SELECT id, title, kind, file_id, url
             FROM materials
-            WHERE subject_id = ? AND section = ?
+            WHERE subject_id = $1 AND section = $2
             ORDER BY id DESC
             """,
-            (subject_id, section),
+            subject_id,
+            section,
         )
-        return await cur.fetchall()
+    return [(r["id"], r["title"], r["kind"], r["file_id"], r["url"]) for r in rows]
 
 
 async def get_material(material_id: int):
-    async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute(
-            "SELECT id, title, kind, file_id, url FROM materials WHERE id = ?",
-            (material_id,),
+    pool = get_pool()
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT id, title, kind, file_id, url FROM materials WHERE id = $1",
+            material_id,
         )
-        return await cur.fetchone()
+    if not row:
+        return None
+    return (row["id"], row["title"], row["kind"], row["file_id"], row["url"])
 
 
 async def subjects_keyboard(subjects, user_id: int) -> InlineKeyboardMarkup:
@@ -262,14 +279,14 @@ async def back_to_subjects(callback: CallbackQuery) -> None:
 @router.callback_query(F.data.startswith("subj:"))
 async def open_subject(callback: CallbackQuery) -> None:
     subject_id = int(callback.data.split(":")[1])
-    async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute("SELECT name FROM subjects WHERE id = ?", (subject_id,))
-        row = await cur.fetchone()
-    if not row:
+    pool = get_pool()
+    async with pool.acquire() as conn:
+        name = await conn.fetchval("SELECT name FROM subjects WHERE id = $1", subject_id)
+    if not name:
         await callback.answer("Fan topilmadi", show_alert=True)
         return
     await callback.message.edit_text(
-        f"📚 <b>{row[0]}</b>\nBo‘limni tanlang:",
+        f"📚 <b>{name}</b>\nBo‘limni tanlang:",
         reply_markup=await sections_keyboard(subject_id, callback.from_user.id),
         parse_mode="HTML",
     )
@@ -372,9 +389,12 @@ async def admin_add_subject_save(message: Message, state: FSMContext) -> None:
     if not name:
         await message.answer("Fan nomi bo‘sh bo‘lmasin.")
         return
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("INSERT OR IGNORE INTO subjects (name) VALUES (?)", (name,))
-        await db.commit()
+    pool = get_pool()
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO subjects (name) VALUES ($1) ON CONFLICT (name) DO NOTHING",
+            name,
+        )
     await state.clear()
     subjects = await get_subjects()
     await message.answer(
@@ -390,11 +410,9 @@ async def admin_delete_subject(callback: CallbackQuery) -> None:
         await callback.answer("Faqat admin o‘chira oladi", show_alert=True)
         return
     subject_id = int(callback.data.split(":")[2])
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("PRAGMA foreign_keys = ON")
-        await db.execute("DELETE FROM materials WHERE subject_id = ?", (subject_id,))
-        await db.execute("DELETE FROM subjects WHERE id = ?", (subject_id,))
-        await db.commit()
+    pool = get_pool()
+    async with pool.acquire() as conn:
+        await conn.execute("DELETE FROM subjects WHERE id = $1", subject_id)
     subjects = await get_subjects()
     await callback.message.edit_text(
         "✅ Fan o‘chirildi.\nFanlar ro‘yxati:",
@@ -457,15 +475,20 @@ async def admin_add_material_save(message: Message, state: FSMContext) -> None:
         await message.answer("Fayl, video yoki http(s) havola yuboring.")
         return
 
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
+    pool = get_pool()
+    async with pool.acquire() as conn:
+        await conn.execute(
             """
             INSERT INTO materials (subject_id, section, title, kind, file_id, url)
-            VALUES (?, ?, ?, ?, ?, ?)
+            VALUES ($1, $2, $3, $4, $5, $6)
             """,
-            (subject_id, section, title, kind, file_id, url),
+            subject_id,
+            section,
+            title,
+            kind,
+            file_id,
+            url,
         )
-        await db.commit()
 
     await state.clear()
     await message.answer(
@@ -480,9 +503,9 @@ async def admin_delete_material(callback: CallbackQuery) -> None:
         await callback.answer("Faqat admin o‘chira oladi", show_alert=True)
         return
     material_id = int(callback.data.split(":")[2])
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("DELETE FROM materials WHERE id = ?", (material_id,))
-        await db.commit()
+    pool = get_pool()
+    async with pool.acquire() as conn:
+        await conn.execute("DELETE FROM materials WHERE id = $1", material_id)
     try:
         await callback.message.delete()
     except Exception:
@@ -539,12 +562,17 @@ async def admin_add_save(message: Message, state: FSMContext) -> None:
         await message.answer("Faqat raqamdan iborat Telegram ID kiriting.")
         return
     new_id = int(raw)
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            "INSERT OR IGNORE INTO admins (user_id, added_by) VALUES (?, ?)",
-            (new_id, message.from_user.id),
+    pool = get_pool()
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO admins (user_id, added_by)
+            VALUES ($1, $2)
+            ON CONFLICT (user_id) DO NOTHING
+            """,
+            new_id,
+            message.from_user.id,
         )
-        await db.commit()
     await state.clear()
     await message.answer(f"✅ Admin qo‘shildi: <code>{new_id}</code>", parse_mode="HTML")
 
@@ -558,9 +586,9 @@ async def admin_delete(callback: CallbackQuery) -> None:
     if target_id in ADMIN_IDS:
         await callback.answer("Asosiy (.env) adminni o‘chirib bo‘lmaydi", show_alert=True)
         return
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("DELETE FROM admins WHERE user_id = ?", (target_id,))
-        await db.commit()
+    pool = get_pool()
+    async with pool.acquire() as conn:
+        await conn.execute("DELETE FROM admins WHERE user_id = $1", target_id)
     await callback.answer("Admin o‘chirildi")
     await admin_manage_list(callback)
 
@@ -584,6 +612,16 @@ async def keep_alive_loop() -> None:
 
 
 async def main() -> None:
+    global db_pool
+    ssl_ctx = ssl.create_default_context()
+    db_pool = await asyncpg.create_pool(
+        DATABASE_URL,
+        min_size=1,
+        max_size=5,
+        ssl=ssl_ctx,
+        statement_cache_size=0,
+    )
+
     await init_db()
     bot = Bot(token=BOT_TOKEN)
     dp = Dispatcher()
@@ -602,6 +640,8 @@ async def main() -> None:
     finally:
         keep_task.cancel()
         await runner.cleanup()
+        if db_pool is not None:
+            await db_pool.close()
 
 
 if __name__ == "__main__":
